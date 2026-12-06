@@ -42,9 +42,19 @@ def _constant_ce(tokens, class_id, vocab, pad_id):
     mask = tokens != int(pad_id)
     if int(mask.sum().item()) == 0:
         return None
-    logits = torch.full((*tokens.shape, int(vocab)), -20.0)
-    logits[..., int(class_id)] = 20.0
-    return float(F.cross_entropy(logits[mask].float(), tokens[mask]).item())
+    gold = tokens[mask].long()
+    vocab = int(vocab)
+    # Equivalent to CE with logits 20 at class_id and -20 elsewhere, without
+    # materializing a [N, V] tensor (that would not fit a full-split eval).
+    logit_high = 20.0
+    logit_low = -20.0
+    logz = math.log(math.exp(logit_high) + max(vocab - 1, 0) * math.exp(logit_low))
+    nll = torch.where(
+        gold == int(class_id),
+        torch.full((), logz - logit_high, dtype=torch.float32),
+        torch.full((), logz - logit_low, dtype=torch.float32),
+    )
+    return float(nll.mean().item())
 
 
 def _most_frequent_id(tokens, pad_id, vocab):
@@ -161,30 +171,45 @@ def evaluate_windows(
     device = resolve_device(device)
     vqvae.to(device)
     generator.to(device)
-    windows = windows.long().to(device)
+    # Keep full splits on CPU and move one batch at a time so a full-corpus
+    # eval does not try to place every window or every logit on the GPU.
+    windows = windows.long()
     if train_windows is not None:
-        train_windows = train_windows.long().to(device)
+        train_windows = train_windows.long()
 
     pad_id = int(pretok.pad_token_id)
     eos_id = int(pretok.eos_token_id)
     levels = list(vqvae.vq.levels)
     vocab_sizes = list(vqvae.vq.vqvae_vocab_sizes)
     prefix_len = int(generator.prefix_len)
+    pred_levels = levels[1:]
+    pred_vocabs = vocab_sizes[1:]
 
-    recon_logits = []
-    recon_tokens = []
+    recon_nll = 0.0
+    recon_correct = 0.0
+    recon_n = 0
+    level_nll = [0.0] * len(pred_levels)
+    level_correct = [0.0] * len(pred_levels)
+    level_count = [0] * len(pred_levels)
+    repl_correct = 0.0
+    repl_n = 0
     code_chunks = []
-    gen_logits = []
-    gen_targets = []
-    replaced_tokens = []
-    replaced_gold = []
+    recon_tokens = []
 
     with torch.no_grad():
         for batch in _batches(windows, batch_size, max_windows):
+            batch = batch.to(device)
             logits, indices = vqvae.reconstruct_logits(batch)
-            recon_logits.append(logits.cpu())
-            recon_tokens.append(batch.cpu())
-            code_chunks.append(indices.cpu())
+            mask = batch != pad_id
+            n = int(mask.sum().item())
+            if n:
+                recon_nll += float(
+                    F.cross_entropy(logits[mask].float(), batch[mask], reduction="sum").item()
+                )
+                recon_correct += float((logits.argmax(dim=-1)[mask] == batch[mask]).sum().item())
+                recon_n += n
+            recon_tokens.append(batch.detach().cpu())
+            code_chunks.append(indices.detach().cpu())
 
             ncm_in = vqvae.vq.idx_to_ncm_input(indices)
             prefix = _prefix(batch.shape[0], prefix_len, eos_id, device)
@@ -196,8 +221,22 @@ def evaluate_windows(
                 raise RuntimeError(
                     f"generator length {pred_logits.shape[1]} != target length {targets.shape[1]}"
                 )
-            gen_logits.append(pred_logits.cpu())
-            gen_targets.append(targets.cpu())
+            offset = 0
+            for i, (level, vocab) in enumerate(zip(pred_levels, pred_vocabs)):
+                level = int(level)
+                vocab = int(vocab)
+                level_logits = pred_logits[:, offset : offset + level, :vocab]
+                level_tgt = targets[:, offset : offset + level]
+                level_nll[i] += float(
+                    F.cross_entropy(
+                        level_logits.reshape(-1, vocab).float(),
+                        level_tgt.reshape(-1),
+                        reduction="sum",
+                    ).item()
+                )
+                level_correct[i] += float((level_logits.argmax(dim=-1) == level_tgt).sum().item())
+                level_count[i] += int(level_tgt.numel())
+                offset += level
 
             # Gold level-0, argmax of the written levels, then decode.
             offset = 0
@@ -208,30 +247,37 @@ def evaluate_windows(
                 offset += level
             written_idx = torch.cat(written, dim=1)
             decoded = vqvae.decode_logits(written_idx).argmax(dim=-1)
-            replaced_tokens.append(decoded.cpu())
-            replaced_gold.append(batch.cpu())
+            repl_mask = batch != pad_id
+            rn = int(repl_mask.sum().item())
+            if rn:
+                repl_correct += float((decoded[repl_mask] == batch[repl_mask]).sum().item())
+                repl_n += rn
 
-    token_logits = torch.cat(recon_logits, dim=0)
     token_gold = torch.cat(recon_tokens, dim=0)
     all_codes = torch.cat(code_chunks, dim=0)
-    g_logits = torch.cat(gen_logits, dim=0)
-    g_targets = torch.cat(gen_targets, dim=0)
-    recon = _token_ce_acc(token_logits, token_gold, pad_id)
-    # Pad the head vocab dimension if the levels differ. This pilot uses one size.
-    max_vocab = max(int(v) for v in vocab_sizes[1:])
-    if g_logits.shape[-1] != max_vocab:
-        # Heads were concatenated without padding because each head emits its own width
-        # only when widths match. Mixed widths are not used by the shipped configs.
-        raise RuntimeError("mixed codebook sizes need per-level CE only; got unequal head widths")
-    level_stats = _generator_level_stats(g_logits, g_targets, levels[1:], vocab_sizes[1:])
-    repl_tok = torch.cat(replaced_tokens, dim=0)
-    repl_gold = torch.cat(replaced_gold, dim=0)
-    repl_mask = repl_gold != pad_id
-    repl_acc = (
-        float((repl_tok[repl_mask] == repl_gold[repl_mask]).float().mean().item())
-        if int(repl_mask.sum())
-        else None
-    )
+    recon = {
+        "ce": (recon_nll / recon_n) if recon_n else None,
+        "acc": (recon_correct / recon_n) if recon_n else None,
+        "n": recon_n,
+    }
+    per_level = []
+    weighted_sum = 0.0
+    weight = 0
+    for i, (level, vocab) in enumerate(zip(pred_levels, pred_vocabs)):
+        n = level_count[i]
+        ce = (level_nll[i] / n) if n else None
+        acc = (level_correct[i] / n) if n else None
+        per_level.append({"len": int(level), "vocab": int(vocab), "ce": ce if ce is None else float(ce), "exact_acc": acc if acc is None else float(acc)})
+        if ce is not None:
+            weighted_sum += float(ce) * int(level)
+            weight += int(level)
+    level_stats = {
+        "per_level": per_level,
+        "mean_level_ce": float(sum(row["ce"] for row in per_level) / max(len(per_level), 1)),
+        "length_weighted_ce": float(weighted_sum / weight) if weight else None,
+        "mean_exact_acc": float(sum(row["exact_acc"] for row in per_level) / max(len(per_level), 1)),
+    }
+    repl_acc = (repl_correct / repl_n) if repl_n else None
 
     usage = codebook_usage(all_codes, levels, vocab_sizes)
     # Mode and token unigram are counted on the frozen train split when it is
@@ -250,21 +296,22 @@ def evaluate_windows(
         freq_rows = []
         with torch.no_grad():
             for batch in _batches(train_windows, batch_size, max_windows):
+                batch = batch.to(device)
                 train_codes.append(vqvae.encode(batch).cpu())
                 freq_rows.append(batch.cpu())
         train_idx = torch.cat(train_codes, dim=0)
         freq_source = torch.cat(freq_rows, dim=0)
         train_slices = _code_slices(train_idx, levels)
         val_slices = _code_slices(all_codes, levels)
-        level_nll = []
+        level_nll_rows = []
         for level_i, (train_chunk, val_chunk, vocab) in enumerate(
             zip(train_slices, val_slices, vocab_sizes)
         ):
             nll = _smoothed_nll(train_chunk, val_chunk, vocab)
-            level_nll.append({"level": level_i, "nll": nll, "predicted": level_i > 0})
-        predicted = [row["nll"] for row in level_nll if row["predicted"]]
-        baselines["per_level_unigram_nll"] = level_nll
-        baselines["level0_unigram_nll"] = level_nll[0]["nll"]
+            level_nll_rows.append({"level": level_i, "nll": nll, "predicted": level_i > 0})
+        predicted = [row["nll"] for row in level_nll_rows if row["predicted"]]
+        baselines["per_level_unigram_nll"] = level_nll_rows
+        baselines["level0_unigram_nll"] = level_nll_rows[0]["nll"]
         baselines["mean_predicted_level_unigram_nll"] = float(sum(predicted) / max(len(predicted), 1))
         baselines["token_unigram_nll"] = _smoothed_nll(
             _nonpad(freq_source, pad_id), _nonpad(token_gold, pad_id), pretok.vocab_size
@@ -311,6 +358,7 @@ def evaluate_windows(
         "scalar": level_stats["mean_level_ce"],
         "device": str(device),
     }
+
 
 
 def _qualitative(pretok, vqvae, generator, train_idx, visible, n_generate, temperature, eos_id, pad_id):
