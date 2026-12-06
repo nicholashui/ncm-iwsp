@@ -1,0 +1,481 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[letterpaper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,backgrounds,shapes.geometric}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{natbib}
+\usepackage{xcolor}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{placeins}
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\usepackage{microtype}
+\usepackage{indentfirst}
+\usepackage{float}
+\usepackage[hidelinks,unicode,pdfencoding=auto]{hyperref}
+\usepackage{url}
+\setlength{\emergencystretch}{3em}
+
+\setmainfont{Latin Modern Roman}
+\setmonofont{Latin Modern Mono}
+\setsansfont{Latin Modern Sans}
+\setCJKmainfont{Noto Serif CJK TC}[
+  BoldFont={Noto Serif CJK TC Bold},
+  ItalicFont={Noto Serif CJK TC},
+  ItalicFeatures={FakeSlant=0.2},
+  BoldItalicFont={Noto Serif CJK TC Bold},
+  BoldItalicFeatures={FakeSlant=0.2}
+]
+\setCJKsansfont{Noto Sans CJK TC}[BoldFont={Noto Sans CJK TC Bold}]
+\setCJKmonofont{Noto Sans Mono CJK TC}[BoldFont={Noto Sans Mono CJK TC Bold}]
+
+\hypersetup{
+  pdftitle={可解釋權重空間編程用於下一概念建模：NCM-MiniMind-iWSP 試點},
+  pdfauthor={Nicholas Hui}
+}
+
+\setlist[itemize]{leftmargin=1.4em,itemsep=0.25em,topsep=0.3em}
+\setlist[enumerate]{leftmargin=1.4em,itemsep=0.25em,topsep=0.3em}
+\setlength{\parskip}{0.35em}
+\setlength{\parindent}{1.2em}
+\captionsetup{font=small,labelfont=bf,skip=6pt}
+\renewcommand{\refname}{參考文獻}
+\renewcommand{\abstractname}{摘要}
+\renewcommand{\figurename}{圖}
+\renewcommand{\tablename}{表}
+\renewcommand{\appendixname}{附錄}
+
+\newcommand{\NCM}{NCM}
+\newcommand{\iwsp}{iWSP}
+\newcommand{\pilot}{NCM-MiniMind-iWSP-pilot}
+\newcommand{\ncmfam}{NCM-MiniMind-iWSP}
+\newcommand{\gpt}{NCM-GPT1}
+
+\title{\textbf{可解釋權重空間編程用於下一概念建模：\\[0.25em]
+NCM-MiniMind-iWSP 試點實驗與流程}\\[0.55em]
+{\large Interpretable Weight-Space Programming for Next-Concept Modeling:\\[0.15em]
+the NCM-MiniMind-iWSP Pilot}}
+\author{Nicholas Hui}
+\date{2026年12月}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文完整說明本專案中、從零開始的下一概念建模（Next-Concept Modeling）可解釋權重空間編程（\iwsp{}）路徑：方法、實驗掛架，以及已核實的試點量測。
+這\emph{不是}另一份 Model~N~0.2 總論文，也不是梯度訓練的 BookCorpus 模型 \gpt{} 報告。
+可解釋權重空間編程~\citep{mehta2026iwsp}讓代理以程式寫入模型權重與特徵，用固定評估器打分、做可解釋性審計，再迭代——對寫入張量不做反向傳播。
+我們把該迴圈用在極小型殘差多尺度 VQ-VAE 加由粗至細生成器~\citep{kumbong2026ncm}，名稱為 \ncmfam{}／\pilot{}；語料僅用 MiniMind 資料集~\citep{jingyaogong2025minimind}的 \texttt{pretrain\_t2t\_mini.jsonl}，前分詞為 UTF-8 位元組（詞表填至 320）。
+公開掛架位於 \texttt{nicholashui/ncm-iwsp}~\citep{ncm_iwsp_repo}；CUDA 支援於提交 \texttt{6b91c9f}（2026-11-19）進入 \texttt{main}；PR~\#1 合併為 \texttt{37daba7}。
+以 CPU 實例化量得的參數為分詞器 $366{,}240$ + 生成器 $187{,}840$ = $554{,}080$。
+2026-11-19 的內部未發表量測顯示：三輪閉式 stub writer 審計通過、狀態 \texttt{ok}，但在可見集（主報）與隱藏集（僅操作者）上\emph{都沒有}勝過隨機初始化或 unigram 基線。
+定性樣本不是語言；快照是 writer 原始碼副本；打包快取是視窗而非可載入聊天檢查點。
+倉庫內未呼叫付費 API writer 搜尋。
+無反向傳播下的深層殘差階層仍是開放問題~\citep{mehta2026iwsp}。
+\end{abstract}
+
+\section{引言}
+\label{sec:intro}
+
+梯度下降仍是大型語言模型擬合的預設做法。
+\iwsp{}~\citep{mehta2026iwsp}提出另一個問題：代理能否在凍結評估器與可解釋性審計之下，以閉式\emph{編寫}權重，足以完成演算法與小型 NLP 任務？
+已發表的 \iwsp{} NLP 模型約在 $\sim 190{,}000$ 參數；演算法模型往往更小。
+該文自身的限制寫得很清楚：不靠反向傳播去編程深層階層表徵，仍是開放問題。
+
+另一方面，下一概念建模（\NCM{}）~\citep{kumbong2026ncm}以由粗至細的殘差向量量化碼取代下一標記預測。
+官方 \NCM{} 訓練使用 AdamW 與反向傳播。
+在本專案中，梯度 BookCorpus 模型正式名稱\emph{僅}為 \textbf{\gpt{}}（12 層／768 維／12 頭，上下文 512，23 層殘差 VQ，GPT-2 前分詞）。
+該路徑除尺度對照外，不屬本文主題。
+
+本文記錄 NCM~\iwsp{} 工作流所負責的\emph{從零} \iwsp{} 路徑：
+\begin{enumerate}
+  \item \iwsp{} 是什麼，以及官方程式做了什麼、沒做什麼。
+  \item 如何把該方法用在 MiniMind 預訓練文本上的小型 \NCM{}。
+  \item 掛架流程：提出 $\rightarrow$ \texttt{write\_weights} $\rightarrow$ 固定評估 $\rightarrow$ 審計 $\rightarrow$ 迭代。
+  \item 已核實的試點量測（標明為內部／未發表），含誠實的負結果。
+  \item 與 \gpt{}、Model~N~0.2 及未完成工作的硬邊界。
+\end{enumerate}
+
+我們不宣稱已得到可聊天 LLM，不把未核實浮點數當已發表數字，也不把僅存在於本地的打包擴充說成已在 GitHub，除非另行核實。
+
+\section{相關工作}
+\label{sec:related}
+
+\subsection{可解釋權重空間編程}
+
+Mehta 等~\citep{mehta2026iwsp}提出 \iwsp{}：LLM 代理編輯 Python 的 \texttt{write\_weights}（或特徵）程式；固定評估器回傳一個純量；審計拒絕訓練呼叫並要求可讀說明；迴圈迭代。
+官方程式為 \texttt{csinva/weight-space-programming-autoresearch}（套件名 \texttt{interpretable-weight-space-programming}）。
+成功的 transformer 實驗從 3 層、寬度 64 的 GPT 風格網路起步。
+演算法任務在報告的 Opus 跑次可達隱藏集全對；已發表的強 NLP 數字是 TREC 隱藏集準確率 $87.3\%$。
+該倉庫\emph{並未}實作 \NCM{}、VQ-VAE、MiniMind 資料或開放式語言模型預訓練。
+
+\subsection{不必用 Transformer 的權重空間編程}
+
+Ok 與 Lee~\citep{ok2026wsp}研究不必依賴 Transformer 的權重空間編程。
+本文僅作相關方法引用，不是本試點的主方法。
+
+\subsection{下一概念建模}
+
+Kumbong 等~\citep{kumbong2026ncm}定義殘差多尺度 VQ 碼與由粗至細生成器。
+第 $0$ 層可不由生成器預測（\texttt{predict\_level0=false}）；本掛架由評估器持有第 $0$ 層 unigram。
+官方程式：\texttt{HazyResearch/ncm}。
+離散碼概念可追溯至 VQ-VAE~\citep{vandenoord2017vqvae}與 SoundStream 等殘差編解碼~\citep{zeghidour2021soundstream}；視覺自迴歸亦有 next-scale 思路~\citep{tian2024var}。
+
+\subsection{專案命名邊界}
+
+\textbf{\gpt{}} 是梯度 BookCorpus 模型的唯一正式名稱。
+\textbf{\ncmfam{}}／\textbf{\pilot{}} 命名從零 \iwsp{} 路徑。
+\textbf{NCM-iWSP-GPT1}／Model~N 發行屬另一倉庫，不當作本試點結果。
+
+\section{預備知識}
+\label{sec:prelim}
+
+\subsection{\iwsp{} 迴圈}
+
+圖~\ref{fig:iwsp-loop} 描繪單次迭代。
+第 $0$ 輪不改張量：帶種子的初始化即為隨機初始化基線。
+之後輪次可寫入閉式張量。
+本掛架給代理看的純量是 \texttt{mean\_level\_ce}：生成器層級 $1..K-1$ 上各層交叉熵的未加權平均。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=6pt, minimum height=1.05cm},
+  arr/.style={-{Latex}, thick}
+]
+\node[box,fill=blue!8] (p) {提出\\writer 修改};
+\node[box,fill=yellow!15,right=0.55cm of p] (w) {\texttt{write\_weights}\\（無反向傳播）};
+\node[box,fill=green!10,right=0.55cm of w] (e) {固定評估\\（\textbf{可見集}）};
+\node[box,fill=orange!15,right=0.55cm of e] (a) {審計\\writer 檔};
+\node[box,fill=gray!12,right=0.55cm of a] (i) {迭代或\\停止};
+\draw[arr] (p) -- (w);
+\draw[arr] (w) -- (e);
+\draw[arr] (e) -- (a);
+\draw[arr] (a) -- (i);
+\draw[arr,dashed] (i.south) -- ++(0,-0.55) -| node[pos=0.25,below,font=\footnotesize]{下一輪} (p.south);
+\node[anchor=west,font=\footnotesize,text=red!60!black] at ($(e.south west)+(0,-1.15)$)
+  {隱藏集 CE 僅供操作者；絕不給 writer 代理。};
+\end{tikzpicture}
+\caption{\pilot{} 使用的 \iwsp{} 掛架迴圈。}
+\label{fig:iwsp-loop}
+\end{figure}
+
+\subsection{\NCM{} 階層（僅作背景）}
+
+圖~\ref{fig:ncm-c2f} 只在閱讀掛架所需的程度上回顧殘差 VQ 與由粗至細生成——並非重寫整篇 \NCM{} 論文。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=5pt},
+  arr/.style={-{Latex}, thick}
+]
+\node[box,fill=blue!8] (x) {標記 $x$\\（位元組前分詞）};
+\node[box,fill=blue!8,right=0.7cm of x] (enc) {編碼器\\$+$ 殘差 VQ};
+\node[box,fill=green!10,right=0.7cm of enc] (codes) {碼 $r_0,r_1,\ldots$};
+\node[box,fill=orange!12,right=0.7cm of codes] (gen) {生成器\\預測 $r_{1:}$};
+\node[box,fill=gray!12,below=0.7cm of codes] (l0) {第 0 層 unigram\\（評估器持有）};
+\draw[arr] (x) -- (enc);
+\draw[arr] (enc) -- (codes);
+\draw[arr] (codes) -- (gen);
+\draw[arr] (l0) -- (codes);
+\node[anchor=west] at ($(x.west)+(-0.1,-1.7)$) {\footnotesize 試點：層級 $[1,4,8,16,32,64]$，碼本 $256$，嵌入 $64$，生成器 $2\times64\times4$。};
+\end{tikzpicture}
+\caption{殘差多尺度 VQ 與由粗至細生成（試點尺度）。}
+\label{fig:ncm-c2f}
+\end{figure}
+
+\section{掛架與流程}
+\label{sec:harness}
+
+\subsection{倉庫與提交}
+
+公開倉庫：\url{https://github.com/nicholashui/ncm-iwsp}~\citep{ncm_iwsp_repo}。
+本文對 GitHub 陳述所核實的 \texttt{main} 頂端：\texttt{6b91c9f}（「有 GPU 時在 CUDA 上跑 iWSP 評估器」，2026-11-19）。
+PR~\#1（加入 NCM-MiniMind-iWSP 試點掛架）合併為 \texttt{37daba7}。
+在該頂端，\texttt{configs/} 僅有 \texttt{smoke.yaml} 與 \texttt{pilot.yaml}。
+之後的全量打包／串流／取消視窗上限等變更在 2026-11-19 屬\emph{僅本地}擴充，\textbf{不}描述為已在 GitHub。
+
+\subsection{固定架構與被拒絕的訓練}
+
+Writer 收到 \texttt{write\_weights(tokenizer, generator, iteration=0)}，其中 \texttt{tokenizer} 是 VQ-VAE 模組。
+它收不到視窗、標籤或隱藏集。
+審計會拒絕（比對程式碼而非註解）：\texttt{loss.backward}、\texttt{torch.optim}、Adam／AdamW、\texttt{sklearn} 的 \texttt{.fit}、官方 \texttt{train\_tokenizer}/\texttt{train\_generator}、碼本 EMA 更新、\texttt{from\_pretrained}/\texttt{torch.load} 下載，以及接受資料或隱藏集的 \texttt{write\_weights} 簽名。
+缺少足夠長的說明也會失敗。
+Pytest 會掃描套件中的相同呼叫；掃描不是證明。
+
+\subsection{資料打包與切分}
+
+只允許 \texttt{pretrain\_t2t\_mini.jsonl}；打包器會拒絕大型 \texttt{pretrain\_t2t.jsonl} 以及聊天／RL 檔。
+文件先經雜湊切成 \texttt{visible\_train}、\texttt{visible}、\texttt{hidden}，\emph{再}打包成長度 $L$ 的視窗（圖~\ref{fig:splits}）。
+正式 \texttt{pilot.yaml} 上限：\texttt{hidden\_pct}${}={}$1，\texttt{visible\_pct}${}={}$1，\texttt{data.max\_windows}${}={}$256，\texttt{eval.max\_windows}${}={}$32，\texttt{batch\_size}${}={}$4，\texttt{n\_generate}${}={}$2。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=5pt, minimum width=2.4cm},
+  arr/.style={-{Latex}, thick}
+]
+\node[box,fill=gray!10] (raw) {JSONL 文件\\mini 預訓練};
+\node[box,fill=blue!8,right=0.8cm of raw] (hash) {文件\\雜湊切分};
+\node[box,fill=green!10,above right=0.35cm and 0.7cm of hash] (tr) {visible\_train};
+\node[box,fill=yellow!15,right=0.7cm of hash] (vis) {visible};
+\node[box,fill=orange!15,below right=0.35cm and 0.7cm of hash] (hid) {hidden};
+\node[box,fill=gray!12,right=2.8cm of hash] (pack) {打包成\\視窗};
+\draw[arr] (raw) -- (hash);
+\draw[arr] (hash) -- (tr);
+\draw[arr] (hash) -- (vis);
+\draw[arr] (hash) -- (hid);
+\draw[arr] (tr) -| (pack);
+\draw[arr] (vis) -- (pack);
+\draw[arr] (hid) -| (pack);
+\end{tikzpicture}
+\caption{打包前的文件級雜湊切分。}
+\label{fig:splits}
+\end{figure}
+
+\subsection{Stub writer 與第 0 輪}
+
+內建 writer：\texttt{ncm\_iwsp/writers/stub.py}。
+第 $0$ 輪不寫入（隨機初始化基線）。
+第 $1$ 輪起把正弦寫進標記嵌入、把軸對齊原型寫進碼本、把縮放單位陣寫進生成器輸入投影——這是閉式，不是擬合。
+倉庫內不呼叫付費 API。
+
+\subsection{審計流程}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=5pt},
+  decision/.style={draw, diamond, aspect=2.2, align=center, inner sep=1pt},
+  arr/.style={-{Latex}, thick}
+]
+\node[box,fill=yellow!12] (src) {Writer\\原始碼};
+\node[box,fill=blue!8,right=0.6cm of src] (scan) {靜態掃描\\（無訓練 API）};
+\node[decision,right=0.7cm of scan] (ok) {通過？};
+\node[box,fill=green!12,right=0.9cm of ok] (go) {允許寫入\\評估列};
+\node[box,fill=red!12,below=0.7cm of ok] (stop) {拒絕\\本輪};
+\draw[arr] (src) -- (scan);
+\draw[arr] (scan) -- (ok);
+\draw[arr] (ok) -- node[above,font=\footnotesize]{是} (go);
+\draw[arr] (ok) -- node[right,font=\footnotesize]{否} (stop);
+\end{tikzpicture}
+\caption{信任指標前的審計閘門。}
+\label{fig:audit}
+\end{figure}
+
+\subsection{試點成功標準}
+
+在\textbf{隱藏集}上同時勝過隨機初始化與評估器的 unigram 基線，並且通過審計——不是 MiniMind-3 品質，不是 \gpt{} 驗證 CE，也不是 Model~N 聊天品質。
+
+\section{實驗設定}
+\label{sec:setup}
+
+\subsection{模型尺度}
+
+表~\ref{tab:params} 列出公開 README／\texttt{count} 指令的 CPU 實例化計數（無訓練）。
+圖~\ref{fig:scale} 把試點與已發表 \iwsp{} NLP 尺度及 \gpt{}（僅對照）並陳。
+
+\begin{table}[H]
+\centering
+\caption{量得的參數數量（CPU 實例化；含碼本）。}
+\label{tab:params}
+\begin{tabular}{lrrrr}
+\toprule
+設定 & 上下文 & 層級 & 分詞器 & 生成器 \\
+\midrule
+\texttt{smoke.yaml} & 16 & $[1,4,8,16]$ & $58{,}576$ & $32{,}992$ \\
+\texttt{pilot.yaml} & 64 & $[1,4,8,16,32,64]$ & $366{,}240$ & $187{,}840$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent 試點合計：$554{,}080$ 參數。煙測合計：$91{,}568$。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/fig-scale-comparison.png}
+\caption{尺度對照（對數軸）。\gpt{} 柱僅供對照——不是 \iwsp{} 結果。}
+\label{fig:scale}
+\end{figure}
+
+\subsection{前分詞與語料統計}
+
+前分詞為 UTF-8 位元組，詞表填至 $320$（實際使用 $259$：3 個特殊符號 + 256 位元組）。
+mini 語料的內部未發表標記統計（來自全量打包 meta，2026-11-19）：
+$486{,}491{,}829$ 字元；$1{,}220{,}684{,}816$ 標記；約 $0.399$ 字元／標記；約 $2.509$ 標記／字元；$331{,}785{,}437$ 個 CJK 字元；$96{,}785{,}323$ 個 ASCII 字母。
+
+\subsection{授權標記}
+
+MiniMind 資料集卡片同時列出 \textbf{Apache-2.0} 與 \textbf{CC-BY-NC-2.0}~\citep{jingyaogong2025minimind}。
+CC-BY-NC-2.0 為非商業授權。
+本文與掛架\textbf{不}宣稱已取得法律許可。
+語料檔不提交進 git。
+
+\subsection{一次寫入的基線}
+
+Writer 執行前，評估器會記錄：隨機初始化、最頻標記準確率／CE、加一平滑標記 unigram NLL、永遠 PAD 的 CE、均勻細層 CE $\log(\mathrm{codebook})$、第 $0$ 層 unigram NLL，以及預測層級的平均加一 NLL。
+模型比較請用 \texttt{mean\_level\_ce}、\texttt{recon\_ce}、\texttt{token\_unigram\_nll}、\texttt{mean\_predicted\_level\_unigram\_nll}——這些是普通交叉熵——不要只靠常數 logit 的 CE 工具值。
+
+\section{結果}
+\label{sec:results}
+
+本節浮點數皆為 2026-11-19（Asia/Hong\_Kong）的\textbf{內部未發表實驗量測}，表格中適度四捨五入。
+它們不是同儕審查後的正式排行榜數字。
+主報使用\textbf{可見集}。
+隱藏集數字僅見附錄~\ref{app:operator}（面向操作者；不可進入 writer 提示）。
+
+\subsection{正式 \texttt{pilot.yaml} 上限跑次}
+
+三輪 stub；審計通過；狀態 \texttt{ok}；在正式上限下每切分評 $32$ 個視窗；打包視窗每切分上限 $256$。
+
+\begin{table}[H]
+\centering
+\caption{上限跑次：可見集 \texttt{mean\_level\_ce}（nats；愈低愈好）。內部未發表。}
+\label{tab:capped}
+\begin{tabular}{lcccc}
+\toprule
+輪次 & mean\_level\_ce & recon\_acc & 審計 & 狀態 \\
+\midrule
+0（隨機初始化） & $5.711$ & $0.0059$ & pass & ok \\
+1（stub） & $5.842$ & $0.0005$ & pass & ok \\
+2（stub） & $5.830$ & $0.0005$ & pass & ok \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent 可見集基線（同跑次，約數）：標記 unigram NLL $4.210$；預測層平均 unigram NLL $3.821$；第 $0$ 層 unigram NLL $3.692$；均勻細層 CE $5.545$。
+Stub 輪次\emph{差於}隨機初始化，且遠高於 unigram。
+
+\subsection{全切分本地擴充}
+
+僅本地的打包（截至 \texttt{6b91c9f} 不在 GitHub \texttt{main}）取消評估切分的 $256$ 視窗上限，並把 \texttt{visible\_train} 上限設為 $65{,}536$ 視窗以計算基線。
+文件數：visible\_train $1{,}244{,}806$／visible $12{,}688$／hidden $12{,}744$。
+視窗數：$65{,}536$／$190{,}986$／$190{,}010$。
+
+\begin{table}[H]
+\centering
+\caption{全切分跑次：可見集 \texttt{mean\_level\_ce}。內部未發表。僅本地擴充。}
+\label{tab:full}
+\begin{tabular}{lcccc}
+\toprule
+輪次 & mean\_level\_ce & recon\_acc & 審計 & 狀態 \\
+\midrule
+0（隨機初始化） & $5.713$ & $0.0044$ & pass & ok \\
+1（stub） & $5.843$ & $0.0015$ & pass & ok \\
+2（stub） & $5.834$ & $0.0017$ & pass & ok \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent 全切分可見集基線（約數）：標記 unigram NLL $4.294$；預測層平均 unigram NLL $3.294$；第 $0$ 層 unigram NLL $1.407$（低於上限跑次，因為訓練覆蓋是 $65{,}536$ 對 $32$ 視窗——這是評估器的第 $0$ 層 unigram，不是模型的 \texttt{mean\_level\_ce}）；均勻細層 CE $5.545$；最頻標記準確率約 $0.079$；最頻標記 CE 約 $36.84$；永遠 PAD CE 約 $40.00$。
+Stub 仍未勝過隨機初始化或 unigram。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/fig-visible-ce-baselines.png}
+\caption{可見集 stub CE 對基線（內部未發表量測）。}
+\label{fig:ce}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/fig-split-counts.png}
+\caption{全切分文件與視窗計數（內部未發表）。}
+\label{fig:counts}
+\end{figure}
+
+\subsection{定性樣本與產物}
+
+隨機初始化／stub 路徑解出的樣本不是可讀語言（位元組雜訊與重複符號）。
+跑次快照存放的是 writer 原始碼副本，不是神經網路檢查點。
+打包的 \texttt{.pt} 快取存放視窗與 meta，不是可載入的聊天模型。
+本試點沒有寫出可載入的聊天檢查點。
+
+\subsection{未執行的項目}
+
+未從此倉庫啟動付費 Claude／Opus \iwsp{} 搜尋。
+未把 \gpt{} 的 BookCorpus 訓練改成 \iwsp{}。
+未宣稱已從零編程 12 層／768 的 \NCM{}。
+依本次起草指示，未上傳本論文或試點權重至 Hugging Face。
+
+\section{討論}
+\label{sec:discussion}
+
+\subsection{誠實的負結果}
+
+就\emph{掛架}而言試點成功：打包、迴圈、審計、指標與 CUDA 評估皆以狀態 \texttt{ok} 完成。
+就科學成功標準而言失敗：stub 權重在可見集與隱藏集都沒有勝過隨機初始化或 unigram。
+以兩篇權重空間論文對深層殘差階層的限制來看，此失敗在預期內~\citep{mehta2026iwsp,ok2026wsp}。
+
+\subsection{不可通約的損失}
+
+不要把 \texttt{mean\_level\_ce} 與 \gpt{} 驗證曲線或 Model~N 分帶 CE 排成同一張品質表，彷彿它們共享 $\alpha$、分詞器與層級日程。
+不同前分詞與損失加權不是排行榜。
+
+\subsection{尺度}
+
+12 層／768 的 \NCM{} 比已發表 \iwsp{} NLP 模型大數百倍。
+先選極小的 \pilot{} 是刻意的。
+
+\subsection{雙重授權}
+
+MiniMind 資料的研究使用仍處在雙重授權不明地帶；本文標明問題，不主張已獲許可。
+
+\section{結論}
+\label{sec:conclusion}
+
+我們記錄了本專案中 \NCM{} 的從零 \iwsp{} 路徑：方法、掛架、資料規則、審計，以及已核實的試點量測。
+閉式 stub writer 通過審計，但沒有勝過隨機初始化或 unigram 基線。
+此路徑仍與 \gpt{} 及 Model~N~0.2 分開。
+若日後獲准，下一步仍應在相同凍結評估器下、於緊湊尺度使用真正的代理 writer，並繼續把隱藏集指標排除在提示之外。
+
+\section*{致謝}
+
+作者：Nicholas Hui。
+本稿為內部詳細研究草稿。
+刻意省略機器主機名稱、本地檔案系統路徑與硬體規格。
+
+\appendix
+\section{面向操作者的隱藏集指標}
+\label{app:operator}
+
+\textbf{不可進入 writer 提示。不是已發表排行榜數字。}
+內部未發表量測，2026-11-19。
+
+\begin{table}[H]
+\centering
+\caption{隱藏集 \texttt{mean\_level\_ce}（僅操作者）。}
+\begin{tabular}{lcc}
+\toprule
+輪次 & 上限跑次 & 全切分跑次 \\
+\midrule
+0 & $5.734$ & $5.713$ \\
+1 & $5.844$ & $5.844$ \\
+2 & $5.831$ & $5.834$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent 隱藏集成功仍為否：stub 在隱藏集未勝過隨機初始化或 unigram。
+
+\section{GitHub 與僅本地擴充}
+\label{app:github}
+
+已核實的公開 \texttt{main}（\texttt{6b91c9f}）：smoke 與 pilot 設定、掛架模組、stub writer、CUDA 裝置選擇。
+2026-11-19 僅本地（除非後來推送——本稿未再核實推送）：表~\ref{tab:full} 所用的取消上限全切分打包設定／執行器。
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+\end{document}

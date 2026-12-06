@@ -1,0 +1,462 @@
+\documentclass[11pt]{article}
+
+% arXiv-like single-column preprint (matched to Model N 0.2 detailed draft genre).
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,backgrounds,shapes.geometric,shapes.multipart}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{microtype}
+\usepackage{natbib}
+\usepackage{xcolor}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{placeins}
+\usepackage{subcaption}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\hypersetup{
+  pdftitle={Interpretable Weight-Space Programming for Next-Concept Modeling: the NCM-MiniMind-iWSP Pilot},
+  pdfauthor={Nicholas Hui}
+}
+
+\setlist[itemize]{leftmargin=1.4em,itemsep=0.25em,topsep=0.3em}
+\setlist[enumerate]{leftmargin=1.4em,itemsep=0.25em,topsep=0.3em}
+\setlength{\parskip}{0.35em}
+\setlength{\parindent}{1.2em}
+\captionsetup{font=small,labelfont=bf,skip=6pt}
+
+\newcommand{\NCM}{NCM}
+\newcommand{\iwsp}{iWSP}
+\newcommand{\pilot}{NCM-MiniMind-iWSP-pilot}
+\newcommand{\ncmfam}{NCM-MiniMind-iWSP}
+\newcommand{\gpt}{NCM-GPT1}
+
+\title{\textbf{Interpretable Weight-Space Programming for Next-Concept Modeling:\\
+the NCM-MiniMind-iWSP Pilot Harness and Experiments}}
+\author{Nicholas Hui}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This paper is a complete account of the from-zero \iwsp{} path for Next-Concept Modeling in this project: the method, the experimental harness, and the measured pilot runs.
+It is \emph{not} another Model~N~0.2 overview paper, and it is not a report on the gradient-trained BookCorpus model \gpt{}.
+Interpretable weight-space programming~\citep{mehta2026iwsp} lets an agent write model weights and features in code, score them with a fixed evaluator, audit interpretability, and iterate---without backpropagation on the written tensors.
+We apply that loop to a tiny residual multiscale VQ-VAE plus coarse-to-fine generator~\citep{kumbong2026ncm}, named \ncmfam{} / \pilot{}, trained only on \texttt{pretrain\_t2t\_mini.jsonl} from the MiniMind dataset~\citep{jingyaogong2025minimind} with a UTF-8 byte pretok (vocab padded to 320).
+The public harness lives at \texttt{nicholashui/ncm-iwsp}~\citep{ncm_iwsp_repo}; CUDA support reached \texttt{main} at commit \texttt{6b91c9f} (2026-11-19); pull request~\#1 merged as \texttt{37daba7}.
+Pilot parameter counts, measured by CPU instantiation, are $366{,}240$ (tokenizer) + $187{,}840$ (generator) = $554{,}080$.
+Internal unpublished measurements from 2026-11-19 show that a three-iteration closed-form stub writer passed audit with status \texttt{ok}, yet \emph{did not} beat random initialization or unigram baselines on the visible split (primary numbers) or the hidden split (operator-only).
+Qualitative samples were not language; snapshots are writer source copies; packed caches are windows, not loadable chat checkpoints.
+No paid API writer search was run in-repository.
+Deep residual hierarchies without backpropagation remain an open problem~\citep{mehta2026iwsp}.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Gradient descent remains the default way to fit large language models.
+\iwsp{}~\citep{mehta2026iwsp} asks a different question: can an agent \emph{program} weights in closed form, under a frozen evaluator and an interpretability audit, well enough to solve algorithmic and compact NLP tasks?
+Published \iwsp{} NLP models stay near $\sim 190{,}000$ parameters; algorithmic models are often far smaller.
+The paper's own limitation is explicit: programming deep hierarchical representations without backpropagation remains open.
+
+Separately, Next-Concept Modeling (\NCM{})~\citep{kumbong2026ncm} replaces next-token prediction with coarse-to-fine residual vector-quantized codes.
+Official \NCM{} training uses AdamW and backpropagation.
+In this project the gradient BookCorpus model is named \textbf{\gpt{}} only (12 layers / 768 dim / 12 heads, context 512, 23 residual VQ levels, GPT-2 pretok).
+That path is out of scope for this manuscript except as a scale contrast.
+
+This paper documents the \emph{from-zero} \iwsp{} path that the NCM~\iwsp{} workstream owns:
+\begin{enumerate}
+  \item What \iwsp{} is, and what the official code does and does not do.
+  \item How the method was applied to a compact \NCM{} on MiniMind pretrain text.
+  \item The harness workflow: propose $\rightarrow$ \texttt{write\_weights} $\rightarrow$ fixed eval $\rightarrow$ audit $\rightarrow$ iterate.
+  \item Verified pilot measurements (clearly labeled internal / unpublished), including honest negative results.
+  \item Hard boundaries versus \gpt{}, Model~N~0.2, and unfinished work.
+\end{enumerate}
+
+We do not claim a chat-capable LLM, do not treat unverified floats as published numbers, and do not describe local-only packing extensions as already on GitHub unless verified.
+
+\section{Related work}
+\label{sec:related}
+
+\subsection{Interpretable weight-space programming}
+
+Mehta et~al.~\citep{mehta2026iwsp} introduce \iwsp{}: an LLM agent edits a Python \texttt{write\_weights} (or feature) program; a fixed evaluator returns one scalar; an audit rejects training calls and requires a human-readable description; the loop iterates.
+Official code is \texttt{csinva/weight-space-programming-autoresearch} (package \texttt{interpretable-weight-space-programming}).
+Successful transformer runs start from a 3-layer width-64 GPT-style net.
+Algorithmic tasks reach perfect hidden accuracy in reported Opus runs; the strong published NLP number is $87.3\%$ hidden accuracy on TREC.
+The repo does \emph{not} implement \NCM{}, a VQ-VAE, MiniMind data, or open-ended LM pretraining.
+
+\subsection{Weight-space programming without transformers}
+
+Ok and Lee~\citep{ok2026wsp} study weight-space programming that does not require transformers.
+We cite it as related method work; it is not the main method of this pilot.
+
+\subsection{Next-concept modeling}
+
+Kumbong et~al.~\citep{kumbong2026ncm} define residual multiscale VQ codes and a coarse-to-fine generator.
+Level~$0$ may be excluded from the generator (\texttt{predict\_level0=false}); in our harness the evaluator owns the level-$0$ unigram.
+Official code: \texttt{HazyResearch/ncm}.
+VQ discrete codes descend from VQ-VAE~\citep{vandenoord2017vqvae} and residual codecs such as SoundStream~\citep{zeghidour2021soundstream}; next-scale ideas also appear in visual autoregression~\citep{tian2024var}.
+
+\subsection{Project naming boundary}
+
+\textbf{\gpt{}} is the only official name for the gradient BookCorpus model.
+\textbf{\ncmfam{}} / \textbf{\pilot{}} name the from-zero \iwsp{} path.
+\textbf{NCM-iWSP-GPT1} / Model~N releases are a different repository and are not claimed as results of this pilot.
+
+\section{Preliminaries}
+\label{sec:prelim}
+
+\subsection{The \iwsp{} loop}
+
+Figure~\ref{fig:iwsp-loop} sketches one iteration.
+Iteration~$0$ is a no-op on tensors: the seeded initialization is the random-init baseline.
+Later iterations may assign closed-form tensors.
+The agent-facing scalar in this harness is \texttt{mean\_level\_ce}: the unweighted mean of per-level cross-entropies on generator levels $1..K-1$.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=6pt, minimum height=1.05cm},
+  arr/.style={-{Latex}, thick}
+]
+\node[box,fill=blue!8] (p) {Propose\\writer edit};
+\node[box,fill=yellow!15,right=0.55cm of p] (w) {\texttt{write\_weights}\\(no backprop)};
+\node[box,fill=green!10,right=0.55cm of w] (e) {Fixed eval\\on \textbf{visible}};
+\node[box,fill=orange!15,right=0.55cm of e] (a) {Audit\\writer file};
+\node[box,fill=gray!12,right=0.55cm of a] (i) {Iterate or\\stop};
+\draw[arr] (p) -- (w);
+\draw[arr] (w) -- (e);
+\draw[arr] (e) -- (a);
+\draw[arr] (a) -- (i);
+\draw[arr,dashed] (i.south) -- ++(0,-0.55) -| node[pos=0.25,below,font=\footnotesize]{next iteration} (p.south);
+\node[anchor=west,font=\footnotesize,text=red!60!black] at ($(e.south west)+(0,-1.15)$)
+  {Hidden CE is operator-only; never shown to the writer agent.};
+\end{tikzpicture}
+\caption{\iwsp{} harness loop used by \pilot{}.}
+\label{fig:iwsp-loop}
+\end{figure}
+
+\subsection{\NCM{} hierarchy (context only)}
+
+Figure~\ref{fig:ncm-c2f} recalls residual VQ and coarse-to-fine generation at the level needed to read the harness---not a restatement of the full \NCM{} paper.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=5pt},
+  arr/.style={-{Latex}, thick}
+]
+\node[box,fill=blue!8] (x) {Tokens $x$\\(byte pretok)};
+\node[box,fill=blue!8,right=0.7cm of x] (enc) {Encoder\\$+$ residual VQ};
+\node[box,fill=green!10,right=0.7cm of enc] (codes) {Codes $r_0,r_1,\ldots$};
+\node[box,fill=orange!12,right=0.7cm of codes] (gen) {Generator\\predicts $r_{1:}$};
+\node[box,fill=gray!12,below=0.7cm of codes] (l0) {Level-$0$ unigram\\(evaluator-owned)};
+\draw[arr] (x) -- (enc);
+\draw[arr] (enc) -- (codes);
+\draw[arr] (codes) -- (gen);
+\draw[arr] (l0) -- (codes);
+\node[anchor=west] at ($(x.west)+(-0.1,-1.7)$) {\footnotesize Pilot: levels $[1,4,8,16,32,64]$, codebook $256$, embed $64$, generator $2\times64\times4$.};
+\end{tikzpicture}
+\caption{Residual multiscale VQ and coarse-to-fine generation (pilot scale).}
+\label{fig:ncm-c2f}
+\end{figure}
+
+\section{Harness and workflow}
+\label{sec:harness}
+
+\subsection{Repository and commits}
+
+Public repository: \url{https://github.com/nicholashui/ncm-iwsp}~\citep{ncm_iwsp_repo}.
+Verified \texttt{main} tip for this manuscript's GitHub claims: \texttt{6b91c9f} (``Run the iWSP evaluator on CUDA when a GPU is available,'' 2026-11-19).
+PR~\#1 (``Add the NCM-MiniMind-iWSP pilot harness'') merged as \texttt{37daba7}.
+As of that tip, \texttt{configs/} contains only \texttt{smoke.yaml} and \texttt{pilot.yaml}.
+Later full-run packing / streaming / uncapped-eval changes existed as \emph{local-only} extensions on 2026-11-19 and are \textbf{not} described as already on GitHub.
+
+\subsection{Pinned architecture and rejected training}
+
+The writer receives \texttt{write\_weights(tokenizer, generator, iteration=0)} where \texttt{tokenizer} is the VQ-VAE module.
+It does not receive windows, labels, or the hidden split.
+Audit rejects (matched on code, not comments): \texttt{loss.backward}, \texttt{torch.optim}, Adam/AdamW, \texttt{sklearn} \texttt{.fit}, official \texttt{train\_tokenizer}/\texttt{train\_generator}, codebook EMA updates, \texttt{from\_pretrained}/\texttt{torch.load} downloads, and a \texttt{write\_weights} signature that accepts data or the hidden split.
+Missing long descriptions also fail.
+Pytest scans the package for the same calls; a scan is not a proof.
+
+\subsection{Data packing and splits}
+
+Only \texttt{pretrain\_t2t\_mini.jsonl} is allowed; the packer refuses the large \texttt{pretrain\_t2t.jsonl} and chat/RL files.
+Documents are hash-split into \texttt{visible\_train}, \texttt{visible}, and \texttt{hidden} \emph{before} packing into length-$L$ windows (Figure~\ref{fig:splits}).
+Official \texttt{pilot.yaml} caps: \texttt{hidden\_pct}$=1$, \texttt{visible\_pct}$=1$, \texttt{data.max\_windows}$=256$, \texttt{eval.max\_windows}$=32$, \texttt{batch\_size}$=4$, \texttt{n\_generate}$=2$.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=5pt, minimum width=2.4cm},
+  arr/.style={-{Latex}, thick}
+]
+\node[box,fill=gray!10] (raw) {JSONL docs\\mini pretrain};
+\node[box,fill=blue!8,right=0.8cm of raw] (hash) {Document\\hash split};
+\node[box,fill=green!10,above right=0.35cm and 0.7cm of hash] (tr) {visible\_train};
+\node[box,fill=yellow!15,right=0.7cm of hash] (vis) {visible};
+\node[box,fill=orange!15,below right=0.35cm and 0.7cm of hash] (hid) {hidden};
+\node[box,fill=gray!12,right=2.8cm of hash] (pack) {Pack to\\windows};
+\draw[arr] (raw) -- (hash);
+\draw[arr] (hash) -- (tr);
+\draw[arr] (hash) -- (vis);
+\draw[arr] (hash) -- (hid);
+\draw[arr] (tr) -| (pack);
+\draw[arr] (vis) -- (pack);
+\draw[arr] (hid) -| (pack);
+\end{tikzpicture}
+\caption{Document-level hash split before window packing.}
+\label{fig:splits}
+\end{figure}
+
+\subsection{Stub writer and iteration 0}
+
+Shipped writer: \texttt{ncm\_iwsp/writers/stub.py}.
+Iteration~$0$ writes nothing (random-init baseline).
+Iterations~$1+$ write a sinusoid into token embeddings, axis-aligned codebook rows, and a scaled identity into the generator input projection---closed forms, not a fit.
+No paid API is called in-repository.
+
+\subsection{Audit flow}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=5pt},
+  decision/.style={draw, diamond, aspect=2.2, align=center, inner sep=1pt},
+  arr/.style={-{Latex}, thick}
+]
+\node[box,fill=yellow!12] (src) {Writer\\source};
+\node[box,fill=blue!8,right=0.6cm of src] (scan) {Static scan\\(no training APIs)};
+\node[decision,right=0.7cm of scan] (ok) {Pass?};
+\node[box,fill=green!12,right=0.9cm of ok] (go) {Allow eval\\row};
+\node[box,fill=red!12,below=0.7cm of ok] (stop) {Reject\\iteration};
+\draw[arr] (src) -- (scan);
+\draw[arr] (scan) -- (ok);
+\draw[arr] (ok) -- node[above,font=\footnotesize]{yes} (go);
+\draw[arr] (ok) -- node[right,font=\footnotesize]{no} (stop);
+\end{tikzpicture}
+\caption{Audit gate before metrics are trusted.}
+\label{fig:audit}
+\end{figure}
+
+\subsection{Success criterion of the pilot}
+
+Beat \textbf{both} random initialization and the evaluator's unigram baseline on the \textbf{hidden} split, and pass audit---not MiniMind-3 quality, not \gpt{} validation CE, not Model~N chat quality.
+
+\section{Experimental setup}
+\label{sec:setup}
+
+\subsection{Model scale}
+
+Table~\ref{tab:params} reports CPU instantiation counts from the public README / \texttt{count} command (no training).
+Figure~\ref{fig:scale} places the pilot against published \iwsp{} NLP scale and \gpt{} (contrast only).
+
+\begin{table}[H]
+\centering
+\caption{Measured parameter counts (CPU instantiation; codebooks included).}
+\label{tab:params}
+\begin{tabular}{lrrrr}
+\toprule
+Config & Context & Levels & Tokenizer & Generator \\
+\midrule
+\texttt{smoke.yaml} & 16 & $[1,4,8,16]$ & $58{,}576$ & $32{,}992$ \\
+\texttt{pilot.yaml} & 64 & $[1,4,8,16,32,64]$ & $366{,}240$ & $187{,}840$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent Pilot total: $554{,}080$ parameters.
+Smoke total: $91{,}568$.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/fig-scale-comparison.png}
+\caption{Scale contrast (log axis). \gpt{} bar is contrast only---not an \iwsp{} result.}
+\label{fig:scale}
+\end{figure}
+
+\subsection{Pretokenizer and corpus statistics}
+
+Pretok is UTF-8 bytes padded to vocabulary $320$ ($259$ used: 3 specials + 256 bytes).
+Internal unpublished token statistics on the mini corpus (from the full-run pack meta, 2026-11-19):
+$486{,}491{,}829$ characters; $1{,}220{,}684{,}816$ tokens; $\approx 0.399$ chars/token; $\approx 2.509$ tokens/char; $331{,}785{,}437$ CJK characters; $96{,}785{,}323$ ASCII letters.
+
+\subsection{License flag}
+
+The MiniMind dataset card lists \textbf{both} Apache-2.0 and CC-BY-NC-2.0~\citep{jingyaogong2025minimind}.
+CC-BY-NC-2.0 is non-commercial.
+This paper and the harness do \textbf{not} claim legal clearance.
+Corpus files are not committed to git.
+
+\subsection{Baselines logged once}
+
+Before the writer runs, the evaluator logs: random init, most-frequent-token accuracy/CE, add-one token unigram NLL, always-PAD CE, uniform finer-level CE $\log(\mathrm{codebook})$, level-$0$ unigram NLL, and mean add-one NLL of predicted levels.
+Compare models with \texttt{mean\_level\_ce}, \texttt{recon\_ce}, \texttt{token\_unigram\_nll}, and \texttt{mean\_predicted\_level\_unigram\_nll}---ordinary cross-entropies---not the constant-logit CE gadgets alone.
+
+\section{Results}
+\label{sec:results}
+
+All floats in this section are \textbf{internal unpublished experimental measurements} from 2026-11-19 (Asia/Hong\_Kong), rounded for tables where noted.
+They are not presented as peer-reviewed published leaderboard numbers.
+Primary reporting uses the \textbf{visible} split.
+Hidden-split numbers appear only in Appendix~\ref{app:operator} (operator-facing; not for writer prompts).
+
+\subsection{Capped official \texttt{pilot.yaml} run}
+
+Three stub iterations; audit pass; status \texttt{ok}; eval scored $32$ windows/split under the official caps; packed windows capped at $256$ per split.
+
+\begin{table}[H]
+\centering
+\caption{Capped run: visible \texttt{mean\_level\_ce} (nats; lower better). Internal unpublished.}
+\label{tab:capped}
+\begin{tabular}{lcccc}
+\toprule
+Iteration & mean\_level\_ce & recon\_acc & audit & status \\
+\midrule
+0 (random init) & $5.711$ & $0.0059$ & pass & ok \\
+1 (stub) & $5.842$ & $0.0005$ & pass & ok \\
+2 (stub) & $5.830$ & $0.0005$ & pass & ok \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent Visible baselines (same run, rounded): token unigram NLL $4.210$; mean predicted-level unigram NLL $3.821$; level-$0$ unigram NLL $3.692$; uniform finer CE $5.545$.
+Stub iterations are \emph{worse} than random init and far above unigram.
+
+\subsection{Full-split local extension}
+
+Local-only packing (not on GitHub \texttt{main} as of \texttt{6b91c9f}) removed the $256$-window data cap for eval splits while capping \texttt{visible\_train} at $65{,}536$ windows for baseline counts.
+Document counts: visible\_train $1{,}244{,}806$ / visible $12{,}688$ / hidden $12{,}744$.
+Window counts: $65{,}536$ / $190{,}986$ / $190{,}010$.
+
+\begin{table}[H]
+\centering
+\caption{Full-split run: visible \texttt{mean\_level\_ce}. Internal unpublished. Local extension.}
+\label{tab:full}
+\begin{tabular}{lcccc}
+\toprule
+Iteration & mean\_level\_ce & recon\_acc & audit & status \\
+\midrule
+0 (random init) & $5.713$ & $0.0044$ & pass & ok \\
+1 (stub) & $5.843$ & $0.0015$ & pass & ok \\
+2 (stub) & $5.834$ & $0.0017$ & pass & ok \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent Full-run visible baselines (rounded): token unigram NLL $4.294$; mean predicted-level unigram NLL $3.294$; level-$0$ unigram NLL $1.407$ (lower than the capped run because train coverage is $65{,}536$ vs $32$ windows---this is the evaluator's level-$0$ unigram, not the model's \texttt{mean\_level\_ce}); uniform finer CE $5.545$; most-frequent-token accuracy $\approx 0.079$; most-frequent-token CE $\approx 36.84$; always-PAD CE $\approx 40.00$.
+Stub still did not beat random init or unigram.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/fig-visible-ce-baselines.png}
+\caption{Visible stub CE versus baselines (internal unpublished measurements).}
+\label{fig:ce}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/fig-split-counts.png}
+\caption{Full-run document and window counts (internal unpublished).}
+\label{fig:counts}
+\end{figure}
+
+\subsection{Qualitative samples and artifacts}
+
+Decoded samples from random-init / stub paths were not readable language (byte garbage and repetitive symbols).
+Run snapshots store copies of the writer source; they are not neural checkpoints.
+Packed \texttt{.pt} caches store windows and meta, not a loadable chat model.
+No loadable chat checkpoint was written by this pilot.
+
+\subsection{What was not run}
+
+No paid Claude/Opus \iwsp{} search was launched from this repository.
+No conversion of \gpt{} BookCorpus training into \iwsp{}.
+No claim that a 12L/768 \NCM{} was programmed from zero.
+No Hugging Face upload of this paper or pilot weights (per operator instruction for this draft).
+
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Honest negative result}
+
+The pilot succeeded as a \emph{harness} demonstration: pack, loop, audit, metrics, and CUDA eval all completed with status \texttt{ok}.
+It failed the scientific success criterion: stub weights did not beat random init or unigram on visible or hidden splits.
+That failure is expected given both weight-space papers' limitations on deep residual hierarchies~\citep{mehta2026iwsp,ok2026wsp}.
+
+\subsection{Incommensurable losses}
+
+Do not rank \texttt{mean\_level\_ce} against \gpt{} validation curves or Model~N band CE as if they shared $\alpha$, tokenizer, and level schedule.
+Different pretoks and loss weightings are not a quality leaderboard.
+
+\subsection{Scale}
+
+A 12L/768 \NCM{} is hundreds of times larger than published \iwsp{} NLP models.
+Choosing the tiny \pilot{} first was deliberate.
+
+\subsection{Dual license}
+
+Research use of MiniMind data remains under a dual-license cloud; this manuscript flags the issue and does not assert clearance.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We documented the from-zero \iwsp{} path for \NCM{} in this project: method, harness, data rules, audit, and verified pilot measurements.
+The closed-form stub writer passed audit but did not beat random initialization or unigram baselines.
+The path remains distinct from \gpt{} and from Model~N~0.2.
+Future work---if approved---would require a real agent writer under the same frozen evaluator, still at compact scale, with hidden metrics kept off-prompt.
+
+\section*{Acknowledgments}
+
+Author: Nicholas Hui.
+This manuscript was prepared as an internal detailed research draft.
+Machine hostnames, local filesystem paths, and hardware specifications are intentionally omitted.
+
+\appendix
+\section{Operator-facing hidden-split metrics}
+\label{app:operator}
+
+\textbf{Not for writer prompts. Not published leaderboard numbers.}
+Internal unpublished measurements, 2026-11-19.
+
+\begin{table}[H]
+\centering
+\caption{Hidden \texttt{mean\_level\_ce} (operator-only).}
+\begin{tabular}{lcc}
+\toprule
+Iteration & Capped run & Full-split run \\
+\midrule
+0 & $5.734$ & $5.713$ \\
+1 & $5.844$ & $5.844$ \\
+2 & $5.831$ & $5.834$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent Hidden success remained false: stub did not beat random init or unigram on the hidden split.
+
+\section{GitHub versus local-only extensions}
+\label{app:github}
+
+Verified on public \texttt{main} at \texttt{6b91c9f}: smoke + pilot configs, harness modules, stub writer, CUDA device selection.
+Local-only on 2026-11-19 (unless later pushed---not verified for this draft): uncapped full-split packing config/runner used for Table~\ref{tab:full}.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+\end{document}

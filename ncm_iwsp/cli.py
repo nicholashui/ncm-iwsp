@@ -32,6 +32,7 @@ def _cmd_pack(args) -> int:
     if args.demo:
         hidden_pct = max(hidden_pct, 10)
         visible_pct = max(visible_pct, 10)
+    train_cap = data.get("max_train_windows", None)
     cache = make_cache(
         texts,
         pretok,
@@ -39,6 +40,7 @@ def _cmd_pack(args) -> int:
         hidden_pct=hidden_pct,
         visible_pct=visible_pct,
         max_windows=int(data.get("max_windows", 0) or 0),
+        max_train_windows=None if train_cap is None else int(train_cap or 0),
     )
     save_cache(cache, args.out)
     print(json.dumps(cache["meta"], indent=2, ensure_ascii=False))

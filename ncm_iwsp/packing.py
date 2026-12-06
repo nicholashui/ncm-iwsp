@@ -162,6 +162,7 @@ def make_cache(
     hidden_pct: int,
     visible_pct: int,
     max_windows: int = 0,
+    max_train_windows: int | None = None,
 ) -> dict:
     groups = split_documents(texts, hidden_pct, visible_pct)
     missing = [name for name, docs in groups.items() if not docs]
@@ -170,10 +171,12 @@ def make_cache(
             f"document split left {missing} empty. Lower the percentages or add documents. "
             "Splits are by document hash before packing, so a handful of rows can miss a bucket."
         )
-    packed = {
-        name: pack_documents(docs, pretok, context_length, max_windows=max_windows)
-        for name, docs in groups.items()
-    }
+    packed = {}
+    for name, docs in groups.items():
+        cap = int(max_windows or 0)
+        if name == "visible_train" and max_train_windows is not None:
+            cap = int(max_train_windows or 0)
+        packed[name] = pack_documents(docs, pretok, context_length, max_windows=cap)
     stats = pretok.token_stats(texts)
     meta = {
         "context_length": int(context_length),
@@ -189,6 +192,8 @@ def make_cache(
         "token_stats": stats,
         "hidden_pct": int(hidden_pct),
         "visible_pct": int(visible_pct),
+        "max_windows": int(max_windows or 0),
+        "max_train_windows": None if max_train_windows is None else int(max_train_windows or 0),
         "format": "packed_windows",
     }
     return {**packed, "meta": meta}
