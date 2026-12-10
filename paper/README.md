@@ -11,4 +11,4 @@ Bilingual detailed research papers on interpretable weight-space programming app
 
 Figures: `figures/`. Verification snapshots of rounded internal measurements: `_verify/`.
 
-Not uploaded to Hugging Face. Model N 0.1 paper untouched.
+Not uploaded to Hugging Face. Model N 0.2 paper untouched.
